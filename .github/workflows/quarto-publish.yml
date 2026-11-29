@@ -266,14 +266,6 @@ jobs:
           }
           RS
 
-      - name: Commit updated dependency files
-        if: github.event_name != 'pull_request'
-        run: |
-          git config --local user.name "$GITHUB_ACTOR"
-          git config --local user.email "$GITHUB_ACTOR@users.noreply.github.com"
-          git add DESCRIPTION requirements.txt Julia/Project.toml
-          git commit -m 'chore: update dependencies [skip ci]' || echo "No changes to commit"
-          git push origin || echo "No changes to push"
 
       # ── Render (shared composite action: temp dir, Julia and
       # parallel pre-renders, skill ZIP, babelquarto + retry, zh
@@ -287,6 +279,19 @@ jobs:
           lib_path: ${{ steps.setup-env.outputs.lib-path }}
           tmp_dir: ${{ env.TMP_DIR }}
 
+
+      # AFTER Render site, not before: only a dependency set proven by a
+      # successful render may be committed to main. The scan is idempotent,
+      # so a failed render simply re-scans on the next run instead of
+      # leaving unvalidated DESCRIPTION changes on the default branch.
+      - name: Commit updated dependency files
+        if: github.event_name != 'pull_request'
+        run: |
+          git config --local user.name "$GITHUB_ACTOR"
+          git config --local user.email "$GITHUB_ACTOR@users.noreply.github.com"
+          git add DESCRIPTION requirements.txt Julia/Project.toml
+          git commit -m 'chore: update dependencies [skip ci]' || echo "No changes to commit"
+          git push origin || echo "No changes to push"
       # ── Save freeze cache (ALWAYS – even on failure) ─────────
       # This is the key to reducing wasted work across consecutive
       # failed builds. Even if the render fails on file #400,
