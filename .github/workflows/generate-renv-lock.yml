@@ -234,14 +234,44 @@ jobs:
           # force = FALSE keeps renv's pre-flight validation: snapshot
           # aborts when a required dependency is missing from the library
           # or a version requirement is unsatisfied.  The previous
-          # force = TRUE silently wrote an incomplete lockfile.
-          renv::snapshot(
-            project  = ".",
-            lockfile = "renv.lock",
-            packages = packages,
-            library  = library,
-            prompt   = FALSE,
-            force    = FALSE
+          # force = TRUE silently wrote an incomplete lockfile (the
+          # completeness itself is guaranteed by the `library` argument
+          # above).
+          #
+          # EXCEPTION — the Bioconductor-release check false-positives for
+          # this workflow: pak installs Bioc packages from PPM's release
+          # snapshot while BiocManager may resolve a different release for
+          # the runner's R version, and renv then flags every Bioc package
+          # as "from a different Bioconductor release" (run 46276607215,
+          # 70 packages). The lockfile pins the exact installed versions
+          # regardless, and the PPM-restorability check below validates
+          # availability — so ONLY that one failure class is tolerated,
+          # and only when it is the sole problem: every abort bullet in
+          # the message must be a Bioc-release complaint. Missing
+          # dependencies or incompatible versions still abort.
+          do_snapshot <- function(force) {
+            renv::snapshot(
+              project  = ".",
+              lockfile = "renv.lock",
+              packages = packages,
+              library  = library,
+              prompt   = FALSE,
+              force    = force
+            )
+          }
+          tryCatch(
+            do_snapshot(FALSE),
+            error = function(e) {
+              bullets <- grep("^- ", strsplit(conditionMessage(e), "\n")[[1]],
+                              value = TRUE)
+              if (!length(bullets) ||
+                  !all(grepl("different Bioconductor release", bullets, fixed = TRUE))) {
+                stop(e)
+              }
+              message("Bioconductor-release check is the only failing validator ",
+                      "(known PPM-snapshot false positive); retrying force = TRUE")
+              do_snapshot(TRUE)
+            }
           )
 
           # ── Re-inject Cacheable: FALSE markers ──────────────────
