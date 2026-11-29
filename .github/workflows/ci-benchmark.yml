@@ -9,9 +9,9 @@
 # ║                                                                      ║
 # ║  Mirrors the render pipeline of quarto-publish-update-cache.yml      ║
 # ║  (pre-render all non-frozen → babelquarto → zh figure rewrite →     ║
-# ║  lazy-load) so timings are comparable with real builds.              ║
-# ║  NOTE: once C1 extracts composite actions, the shared setup steps    ║
-# ║  below should be replaced by the .github/actions/ equivalents.       ║
+# ║  lazy-load) so timings are comparable with real builds. The env     ║
+# ║  setup is the shared .github/actions/setup-render-env composite     ║
+# ║  (C1), so the benchmark cannot drift from the real build pipeline.  ║
 # ╚══════════════════════════════════════════════════════════════════════╝
 
 name: CI Benchmark
@@ -69,194 +69,35 @@ jobs:
       - name: Mark phase — cache-restore done
         run: echo "cache_restore=$(date +%s)" >> /tmp/benchmark-clock
 
-      # ── Environment (mirrors quarto-publish.yml) ─────────────
-      - name: Set up Quarto
-        uses: quarto-dev/quarto-actions/setup@v2
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # ── Environment (shared composite action, C1) ───────────────
+      # Replaces this workflow's own Quarto + R/renv + system-reqs +
+      # Python + Julia/QNR setup block: the composite action is what the
+      # publish workflows run, so the benchmark can no longer drift from
+      # the real build pipeline. Julia is forced on (need_julia /
+      # julia_frozen / julia_missing): cold builds delete _freeze, so
+      # Julia qmds re-execute during the babelquarto render — run
+      # 38109155362 died there with "Ensuring an updated julia server
+      # environment failed" because no Julia was installed.
+      - name: Set up render environment
+        id: setup-env
+        uses: ./.github/actions/setup-render-env
         with:
-          tinytex: true
+          gh_token: ${{ secrets.GITHUB_TOKEN }}
+          need_julia: 'true'
+          julia_frozen: '0'
+          julia_missing: 'true'
 
-      - name: Mark phase — quarto setup done
-        run: echo "quarto_setup=$(date +%s)" >> /tmp/benchmark-clock
-
-      - uses: r-lib/actions/setup-r@v2
-        with:
-          use-public-rspm: true
-
-      # R dependencies via renv lockfile (issue #306, B1) — mirrors
-      # quarto-publish.yml: setup-renv keys its cache on the renv.lock
-      # hash; a changed lockfile only pays the delta.
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y \
-            libcurl4-openssl-dev \
-            libudunits2-dev \
-            libglpk-dev \
-            librsvg2-dev
-
-      # pak derives the system requirements of the full dependency closure
-      # from DESCRIPTION — the same job PKG_SYSREQS=true used to do inside
-      # setup-r-dependencies.  This MUST run before setup-renv: renv
-      # load-tests every package during restore, so missing system
-      # libraries (e.g. librsvg behind rsvg) would abort it.  pak installs
-      # as a PPM binary in seconds; pkg_sysreqs() only returns the install
-      # commands (it never installs), so run them through a privileged
-      # shell here.  The explicit apt line above covers the libraries
-      # known to be needed; this catches anything else in the closure.
-      - name: Install system requirements for locked packages
-        run: |
-          Rscript -e 'if (!requireNamespace("pak", quietly = TRUE)) install.packages("pak")'
-          SCRIPTS=$(Rscript -e 'cat(pak::pkg_sysreqs("deps::.")$install_scripts, sep = "\n")')
-          if [ -n "$SCRIPTS" ]; then
-            echo "$SCRIPTS" | sudo bash
-          else
-            echo "No additional system requirements needed"
-          fi
-
-      - uses: r-lib/actions/setup-renv@v2
-        env:
-          RENV_CONFIG_SANDBOX_ENABLED: false
-
-
-      # Mark AFTER setup-renv + sysreqs so r_deps measures the new pipeline.
-      - name: Mark phase — R dependencies done
-        run: echo "r_deps=$(date +%s)" >> /tmp/benchmark-clock
+      # Coarse phase covering the whole composite block; finer per-step
+      # wall times stay visible in the run log (the composite expands
+      # into individual steps there).
+      - name: Mark phase — env setup done
+        run: echo "env_setup=$(date +%s)" >> /tmp/benchmark-clock
 
       # Workers pre-render inside an isolated clone of the repo, so renv's
-      # activation code (which resolves the project library relative to the
-      # working directory and relies on autoloader wiring) does not run
-      # there — CI run 38082831797: every R-based worker render failed with
-      # LibPaths = [/home/runner/work/_temp/Library, /opt/R/...] and
-      # "knitr: (None)". Point R_LIBS at the restored project library so
-      # each worker session can see the locked packages. R prepends R_LIBS
-      # to .libPaths(), ahead of R_LIBS_USER.
-      - name: Resolve project renv library path
-        id: renv-lib
-        run: |
-          # Ask R where the restored project library actually lives: renv
-          # >= 1.1 relocates project libraries out of <project>/renv/library
-          # into a per-project cache (~/.cache/R/renv/library/<proj>-<hash>/
-          # ...), so never hard-code the path. renv::paths$library() reports
-          # it directly; .libPaths()[1] (set by the autoloader's renv::load())
-          # agrees. Accept a candidate only if it exists and contains a
-          # locked package (jsonlite). writeLines() avoids cat()'s space
-          # separator, which corrupts path matching.
-          Rscript - <<'RS' > /tmp/renv-lib-candidates.txt
-          lib <- tryCatch(renv::paths$library(project = getwd()), error = function(e) NULL)
-          cands <- c(if (!is.null(lib)) normalizePath(lib, mustWork = FALSE),
-                     .libPaths()[1])
-          writeLines(unique(cands))
-          RS
-          LIB_PATH=""
-          while IFS= read -r CANDIDATE; do
-            if [ -n "$CANDIDATE" ] && [ -d "$CANDIDATE/jsonlite" ]; then
-              LIB_PATH=$(cd "$CANDIDATE" && pwd -P)
-              break
-            fi
-          done < <(grep '^/' /tmp/renv-lib-candidates.txt || true)
-          if [ -z "$LIB_PATH" ]; then
-            echo "::error::Could not locate the restored renv project library."
-            echo "--- candidates ---"
-            cat /tmp/renv-lib-candidates.txt || true
-            echo "--- workspace renv layout ---"
-            ls -la renv/ 2>/dev/null || echo "(no renv/ directory)"
-            find . -maxdepth 4 -type d -path '*renv*' 2>/dev/null | head -20
-            echo "--- RENV_PATHS_ROOT=$RENV_PATHS_ROOT ---"
-            ls "$RENV_PATHS_ROOT" 2>/dev/null | head || true
-            exit 1
-          fi
-          echo "lib-path=$LIB_PATH" >> "$GITHUB_OUTPUT"
-          echo "Project renv library: $LIB_PATH"
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.11'
-          cache: 'pip'
-
-      - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then
-            pip install -r requirements.txt
-          fi
-
-      - name: Mark phase — python setup done
-        run: echo "python_setup=$(date +%s)" >> /tmp/benchmark-clock
-
-      # ── Julia Setup ──────────────────────────────────────────
-      # Cold builds (force_full_rebuild) delete _freeze, so Julia/Heatmap.qmd
-      # and friends re-execute during the babelquarto render — benchmark run
-      # 38109155362 died there with "Ensuring an updated julia server
-      # environment failed" because no Julia was installed.  Mirror the
-      # setup from quarto-publish-update-cache.yml: Julia + a pinned
-      # QuartoNotebookRunner environment (QUARTO_JULIA_PROJECT skips Quarto's
-      # ensureQuartoNotebookRunnerEnvironment, which needs network+Pkg.update
-      # at render time) + the tutorial project env.
-      - name: Set up Julia
-        uses: julia-actions/setup-julia@v3
-        with:
-          version: '1'
-
-      - name: Cache Julia packages
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.julia
-          key: julia-packages-${{ runner.os }}-${{ hashFiles('Julia/Project.toml') }}
-          restore-keys: |
-            julia-packages-${{ runner.os }}-
-
-      - name: Install Julia packages
-        run: |
-          # Find the QuartoNotebookRunner version required by this Quarto installation.
-          # Quarto bundles its own julia-engine Project.toml that pins an exact QNR version.
-          JULIA_ENGINE_PROJ=$(find /opt/quarto -name "Project.toml" -path "*/julia-engine/*" 2>/dev/null | head -1)
-          QNR_VERSION=""
-          if [ -n "$JULIA_ENGINE_PROJ" ]; then
-            QNR_VERSION=$(grep -oP 'QuartoNotebookRunner = "=([^"]+)"' "$JULIA_ENGINE_PROJ" \
-              | grep -oP '[0-9]+\.[0-9]+\.[0-9]+' || true)
-            echo "Quarto requires QuartoNotebookRunner=${QNR_VERSION}"
-          fi
-
-          # Create a dedicated QNR environment.  Setting QUARTO_JULIA_PROJECT to this
-          # path tells Quarto to skip ensureQuartoNotebookRunnerEnvironment (which calls
-          # Pkg.update() and needs network at render time) and simply verify QNR loads.
-          QNR_ENV="${HOME}/.julia/environments/quarto-julia-env"
-          mkdir -p "${QNR_ENV}"
-
-          if [ -n "$QNR_VERSION" ]; then
-            julia --project="${QNR_ENV}" -e "
-              using Pkg
-              Pkg.add(name=\"QuartoNotebookRunner\", version=\"${QNR_VERSION}\")
-              Pkg.instantiate()
-              using QuartoNotebookRunner
-              println(\"QuartoNotebookRunner \$(pkgversion(QuartoNotebookRunner)) ready\")
-            "
-          else
-            julia --project="${QNR_ENV}" -e '
-              using Pkg
-              Pkg.add("QuartoNotebookRunner")
-              Pkg.instantiate()
-              using QuartoNotebookRunner
-              println("QuartoNotebookRunner $(pkgversion(QuartoNotebookRunner)) ready")
-            '
-          fi
-
-          # Export so the render step can pick it up.
-          echo "QUARTO_JULIA_PROJECT=${QNR_ENV}" >> "$GITHUB_ENV"
-
-          # Pre-instantiate the tutorial project environment (Julia/Project.toml).
-          # QNR workers use JULIA_PROJECT=@. and cd into the notebook directory,
-          # so they automatically pick up Julia/Project.toml for CairoMakie etc.
-          julia --project=Julia -e '
-            using Pkg
-            Pkg.resolve()
-            Pkg.instantiate()
-            using CairoMakie, DataFrames, Statistics
-            println("Tutorial packages ready")
-          '
+      # autoloader wiring does not run there — the composite action
+      # resolves the restored project library and exposes it as lib-path;
+      # point R_LIBS at it below (incident 38082831797: workers saw
+      # LibPaths = [_temp/Library, /opt/R/...] with "knitr: (None)").
 
       # Pre-render Julia notebooks to avoid OOM during the R-heavy main render.
       # Also REQUIRED for correctness: without this step babelquarto executes
@@ -276,8 +117,9 @@ jobs:
         run: python3 .github/scripts/heal-freeze-site-libs.py
 
       - name: Pre-render Julia notebooks
+        if: steps.setup-env.outputs.julia-ready == 'true'
         env:
-          QUARTO_JULIA_PROJECT: ${{ env.QUARTO_JULIA_PROJECT }}
+          # QUARTO_JULIA_PROJECT arrives via GITHUB_ENV from setup-render-env
           TMPDIR: ${{ env.TMP_DIR }}
           TMP: ${{ env.TMP_DIR }}
           TEMP: ${{ env.TMP_DIR }}
@@ -308,7 +150,7 @@ jobs:
           TMPDIR: ${{ env.TMP_DIR }}
           TMP: ${{ env.TMP_DIR }}
           TEMP: ${{ env.TMP_DIR }}
-          R_LIBS: ${{ steps.renv-lib.outputs.lib-path }}
+          R_LIBS: ${{ steps.setup-env.outputs.lib-path }}
           # 4 vCPU / 16 GB runner: each worker runs its own quarto+R session
           # (~1–1.5 GB peak), so 4 concurrent workers fit comfortably.
           JOBS: '4'
@@ -465,9 +307,7 @@ jobs:
 
           ordered = [
               ("cache_restore", "Cache restore"),
-              ("quarto_setup", "Quarto setup"),
-              ("r_deps", "R dependencies"),
-              ("python_setup", "Python setup"),
+              ("env_setup", "Environment (composite action)"),
               ("pre_render", "Pre-render non-frozen QMDs"),
               ("render", "Babelquarto render + postprocess"),
           ]
