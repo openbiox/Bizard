@@ -80,6 +80,33 @@ jobs:
         with:
           use-public-rspm: true
 
+      # ── Pin the PPM snapshot to an immutable dated URL ─────────
+      # setup-r's use-public-rspm points RSPM/RENV_CONFIG_REPOS_OVERRIDE
+      # at PPM's rolling "__linux__/<distro>/latest" index, which is a
+      # moving target: PMCMRplus 1.9.13 appeared on it at 21:30 and was
+      # rolled back to 1.9.12 by 22:18 on 2026-11-29 while CRAN kept
+      # serving 1.9.13 (runs 46292673432 / 46306188637 / 46312136413).
+      # Every layer below (pak install, both guards, snapshot, verify)
+      # and the render CI's restore must see the SAME immutable surface,
+      # so this workflow re-pins everything to a dated snapshot — PPM
+      # guarantees dated URLs stay available forever.
+      - name: Pin PPM to a dated snapshot
+        run: |
+          for back in 1 2 3; do
+            D=$(date -u -d "-${back} day" +%F)
+            URL="https://packagemanager.posit.co/cran/__linux__/resolute/${D}"
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 "$URL/src/contrib/PACKAGES")
+            if [ "$CODE" = "200" ]; then
+              echo "PPM snapshot pinned to $URL"
+              echo "RSPM=$URL" >> "$GITHUB_ENV"
+              echo "RENV_CONFIG_REPOS_OVERRIDE=$URL" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "$URL not available (HTTP $CODE); trying an older date"
+          done
+          echo "::warning::no dated PPM snapshot found; falling back to 'latest'"
+          exit 0
+
       # hiplotlib carries a git submodule pointing at
       # git@github.com:hiplot/rscheduler.git; runners have no SSH key, so
       # rewrite every SSH GitHub URL to HTTPS before any clone happens.
@@ -446,6 +473,20 @@ jobs:
                       length(markers), paste(markers, collapse = ", ")))
           cat("\n")
           RS
+
+      # ── Reconcile lockfile records with the dated PPM index ──
+      # renv::snapshot's record resolution can consult surfaces beyond
+      # the PPM-enforcement guards (run 46306188637: PMCMRplus recorded
+      # at CRAN's 1.9.13 while PPM served 1.9.12, failing the verify).
+      # Align every Repository-source record to the dated index — the
+      # exact surface the verify step and the render CI restore from —
+      # and rewrite R.Repositories to the dated snapshot so the render's
+      # restore keeps getting PPM binaries.
+      - name: Reconcile lockfile with the dated PPM index
+        run: |
+          Rscript -e 'idx <- available.packages(repos = Sys.getenv("RENV_CONFIG_REPOS_OVERRIDE"), type = "source"); out <- data.frame(pkg = rownames(idx), version = unname(idx[, "Version"])); write.table(out, "/tmp/ppm-versions.csv", row.names = FALSE, quote = FALSE, sep = ",")'
+          python3 .github/scripts/reconcile-lockfile-ppm.py \
+            renv.lock /tmp/ppm-versions.csv "$RENV_CONFIG_REPOS_OVERRIDE"
 
       - name: Validate lockfile
         run: |
