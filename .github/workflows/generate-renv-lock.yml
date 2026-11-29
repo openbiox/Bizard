@@ -481,7 +481,6 @@ jobs:
               !r$Package %in% standard
           }, lock$Packages)
 
-          idx <- available.packages(repos = ppm, type = "source")
           check_url <- function(url) {
             status <- suppressWarnings(system2(
               "curl",
@@ -492,32 +491,57 @@ jobs:
             identical(tail(status, 1), "200")
           }
 
-          failures <- character()
-          archived <- 0L
-          for (r in records) {
-            pkg <- r$Package
-            ver <- r$Version
-            if (pkg %in% rownames(idx) &&
-                identical(unname(idx[pkg, "Version"]), ver)) {
-              next
+          # One availability pass over the records. available.packages()
+          # hits PPM's rolling "latest" index, which is served by a cluster
+          # whose backends can briefly disagree on the newest CRAN release
+          # (run 46306188637: the guards and the snapshot saw PMCMRplus
+          # 1.9.13 within the same minute, the verify query landed on a
+          # backend still serving 1.9.12). Retry the whole pass a few
+          # times before declaring a real failure.
+          check_pass <- function() {
+            idx <- available.packages(repos = ppm, type = "source")
+            failures <- character()
+            archived <- 0L
+            for (r in records) {
+              pkg <- r$Package
+              ver <- r$Version
+              if (pkg %in% rownames(idx) &&
+                  identical(unname(idx[pkg, "Version"]), ver)) {
+                next
+              }
+              urls <- c(
+                sprintf("%s/src/contrib/%s_%s.tar.gz", ppm, pkg, ver),
+                sprintf("%s/src/contrib/Archive/%s/%s_%s.tar.gz", ppm, pkg, pkg, ver)
+              )
+              if (any(vapply(urls, check_url, logical(1)))) {
+                archived <- archived + 1L
+              } else {
+                failures <- c(failures, sprintf("%s %s", pkg, ver))
+              }
             }
-            urls <- c(
-              sprintf("%s/src/contrib/%s_%s.tar.gz", ppm, pkg, ver),
-              sprintf("%s/src/contrib/Archive/%s/%s_%s.tar.gz", ppm, pkg, pkg, ver)
-            )
-            if (any(vapply(urls, check_url, logical(1)))) {
-              archived <- archived + 1L
-            } else {
-              failures <- c(failures, sprintf("%s %s", pkg, ver))
-            }
+            list(failures = failures, archived = archived,
+                 records = length(records), idx = idx)
           }
 
-          message("PPM check: ", length(records), " repository packages; ",
-                  archived, " served from the archive")
-          if (length(failures) > 0) {
+          attempt <- 0L
+          max_attempts <- 3L
+          repeat {
+            attempt <- attempt + 1L
+            res <- check_pass()
+            if (length(res$failures) == 0L || attempt >= max_attempts) break
+            message("PPM availability check failed for ",
+                    length(res$failures), " package(s) on attempt ", attempt,
+                    " (PPM backend skew / ingest lag); retrying in 30 s: ",
+                    paste(res$failures, collapse = ", "))
+            Sys.sleep(30)
+          }
+
+          message("PPM check: ", res$records, " repository packages; ",
+                  res$archived, " served from the archive")
+          if (length(res$failures) > 0) {
             stop(
               "PPM cannot serve these locked versions:\n  ",
-              paste(failures, collapse = "\n  "),
+              paste(res$failures, collapse = "\n  "),
               "\nWait for PPM to ingest the release, then re-run this workflow."
             )
           }
