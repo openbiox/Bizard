@@ -145,6 +145,40 @@ jobs:
           }
           RS
 
+      # ── Align Bioconductor packages with the render-time release ──
+      # pak installs Bioc packages from PPM's snapshot, which for new R
+      # versions lags the release BiocManager resolves (R 4.6.2: PPM =
+      # Bioc 3.23, BiocManager = Bioc 3.24). renv restores Bioc records
+      # through BiocManager at render time and falls back to the newest
+      # version when the pin is absent from that release — run
+      # 46284874455: the lockfile pinned AnnotationDbi 1.74.0, restore
+      # came back with 1.76.1, whose new dependency BiocBaseUtils is not
+      # on PPM, and the install aborted. Upgrading the installed Bioc
+      # packages to BiocManager's release here makes the snapshot pin
+      # exactly what renders can resolve. Only packages whose
+      # packageDescription Repository is Bioconductor are touched, so
+      # CRAN packages stay PPM-resolved (see the RcppArmadillo note in
+      # the LinkingTo step above).
+      - name: Align Bioconductor packages with render-time release
+        run: |
+          Rscript - <<'RS'
+          if (!requireNamespace("BiocManager", quietly = TRUE)) {
+            install.packages("BiocManager", repos = Sys.getenv("RSPM"))
+          }
+          pkgs <- rownames(installed.packages())
+          bioc <- pkgs[vapply(pkgs, function(p) {
+            repo <- packageDescription(p)$Repository
+            !is.null(repo) && grepl("Bioconductor", repo)
+          }, logical(1))]
+          message("Bioc packages installed from PPM snapshot: ", length(bioc))
+          if (length(bioc)) {
+            BiocManager::install(bioc, ask = FALSE, update = TRUE)
+          }
+          message("BiocManager release after alignment: ",
+                  tryCatch(as.character(BiocManager::version()),
+                           error = function(e) "unknown"))
+          RS
+
       # Smoke-test that the locked packages actually LOAD.  Installing is
       # not enough: a missing system library surfaces only at load time,
       # and the previous silently-quiet requireNamespace() check turned
