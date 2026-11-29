@@ -474,6 +474,20 @@ jobs:
           cat("\n")
           RS
 
+      # ── Reconcile lockfile records with the dated PPM index ──
+      # renv::snapshot's record resolution can consult surfaces beyond
+      # the PPM-enforcement guards (run 46306188637: PMCMRplus recorded
+      # at CRAN's 1.9.13 while PPM served 1.9.12, failing the verify).
+      # Align every Repository-source record to the dated index — the
+      # exact surface the verify step and the render CI restore from —
+      # and rewrite R.Repositories to the dated snapshot so the render's
+      # restore keeps getting PPM binaries.
+      - name: Reconcile lockfile with the dated PPM index
+        run: |
+          Rscript -e 'idx <- available.packages(repos = Sys.getenv("RENV_CONFIG_REPOS_OVERRIDE"), type = "source"); out <- data.frame(pkg = rownames(idx), version = unname(idx[, "Version"])); write.table(out, "/tmp/ppm-versions.csv", row.names = FALSE, quote = FALSE, sep = ",")'
+          python3 .github/scripts/reconcile-lockfile-ppm.py \
+            renv.lock /tmp/ppm-versions.csv "$RENV_CONFIG_REPOS_OVERRIDE"
+
       - name: Validate lockfile
         run: |
           Rscript -e '
