@@ -112,29 +112,8 @@ jobs:
       # step below); packages absent from PPM entirely (Bioc, GitHub
       # sources) are skipped by construction.
       - name: Enforce PPM versions for repository packages
-        run: |
-          Rscript - <<'RS'
-          repos <- Sys.getenv("RSPM")
-          if (!nzchar(repos)) stop("RSPM env is not set")
-          idx <- available.packages(repos = repos, type = "source")[, "Version"]
-          ip <- installed.packages(lib.loc = .libPaths())[, "Version"]
-          common <- intersect(rownames(ip), rownames(idx))
-          ahead <- common[vapply(common, function(p)
-            utils::compareVersion(ip[[p]], idx[[p]]) > 0, logical(1))]
-          if (length(ahead)) {
-            message("Reinstalling from PPM (CRAN drifted ahead): ",
-                    paste(ahead, collapse = ", "))
-            install.packages(ahead, repos = repos)
-            ip2 <- installed.packages(lib.loc = .libPaths())[, "Version"]
-            still <- ahead[vapply(ahead, function(p)
-              !identical(unname(ip2[[p]]), unname(idx[[p]])), logical(1))]
-            if (length(still)) {
-              stop("Could not align to PPM versions: ", paste(still, collapse = ", "))
-            }
-          } else {
-            message("All repository packages match PPM's index")
-          }
-          RS
+        run: Rscript .github/scripts/enforce-ppm-versions.R
+
 
       # pak's dependency solve only installs LinkingTo packages when a
       # dependent package compiles from source; with PPM binaries nothing
@@ -214,6 +193,13 @@ jobs:
                   tryCatch(as.character(BiocManager::version()),
                            error = function(e) "unknown"))
           RS
+
+      # Second PPM-enforcement pass: BiocManager::install(update = TRUE)
+      # in the alignment step above also refreshes CRAN dependencies
+      # (run 46292673432: PMCMRplus was re-upgraded 1.9.12 -> 1.9.13
+      # after the first pass), so re-align before anything is snapshotted.
+      - name: Enforce PPM versions after Bioc alignment
+        run: Rscript .github/scripts/enforce-ppm-versions.R
 
       # Smoke-test that the locked packages actually LOAD.  Installing is
       # not enough: a missing system library surfaces only at load time,
