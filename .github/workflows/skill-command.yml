@@ -9,7 +9,7 @@ name: Handle /skill PR Comment Command
 #
 # Usage in a PR comment:
 #   /skill                          → regenerate SKILL.md from all QMD tutorials
-#   /skill --offline                → use offline mode (no LLM API)
+#                                     (always rule-based; see generate-skills.yml)
 # ──────────────────────────────────────────────────────────────────────────────
 on:
   issue_comment:
@@ -74,11 +74,9 @@ jobs:
               return;
             }
 
-            // ── Parse arguments ───────────────────────────────────────────────
-            const parts = context.payload.comment.body.trim().split(/\s+/).slice(1);
-            const offline = parts.includes('--offline') ? 'true' : 'false';
-
             // ── Dispatch the skill generation workflow ────────────────────────
+            // Generation is always rule-based (--offline): the unified
+            // SKILL.md never consumes LLM output, so no mode input exists.
             const defaultBranch = context.payload.repository.default_branch;
             await github.rest.actions.createWorkflowDispatch({
               owner:       context.repo.owner,
@@ -87,16 +85,14 @@ jobs:
               ref:         defaultBranch,
               inputs: {
                 pr_number: String(context.issue.number),
-                offline:   offline,
               },
             });
 
             // ── Post acknowledgement comment ──────────────────────────────────
             const runsUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/workflows/generate-skills.yml`;
-            const modeMsg = offline === 'true' ? ' (offline mode)' : '';
             await github.rest.issues.createComment({
               owner:        context.repo.owner,
               repo:         context.repo.repo,
               issue_number: context.issue.number,
-              body:         `🤖 Skill generation workflow dispatched by @${commenter}${modeMsg}.\n\n[View recent workflow runs](${runsUrl})`,
+              body:         `🤖 Skill generation workflow dispatched by @${commenter}.\n\n[View recent workflow runs](${runsUrl})`,
             });
