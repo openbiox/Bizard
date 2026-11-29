@@ -210,6 +210,8 @@ jobs:
       # missed packages pak installed altogether (run 38098486650).
       - name: Generate renv.lock
         run: |
+          # Previous lockfile for the Cacheable-marker detector below.
+          git show origin/main:renv.lock > /tmp/prev-renv.lock 2>/dev/null || true
           Rscript - <<'RS'
           dcf <- read.dcf("DESCRIPTION")
           pkgs_from_field <- function(field) {
@@ -242,37 +244,109 @@ jobs:
             force    = FALSE
           )
 
-          # Re-inject the cache-bypass marker for 'export' (run 43710846307):
+          # ── Re-inject Cacheable: FALSE markers ──────────────────
           # renv's parallel graph installer builds install-order edges only
-          # over packages it must freshly install. export normally links from
-          # the package cache, so it left the fresh set and its dependent
-          # hiplotlib (GitHub source) built before its transitive dependency
-          # flextable existed — byte-compiling hiplotlib failed with
-          # "there is no package called 'flextable'" and rolled back 717
-          # packages. Cacheable = FALSE keeps export in the fresh-install set
-          # (restoring the flextable -> export -> hiplotlib ordering) at the
-          # cost of one small GitHub-source rebuild per restore. renv itself
-          # does not hash the Cacheable field, and snapshot() derives records
-          # from installed DESCRIPTIONs, so the marker must be re-added after
-          # every snapshot or the weekly refresh would drop it.
-          # Insert the marker as a one-line text edit rather than re-serializing
-          # the whole lockfile: full JSON round-trips either mangle structure
+          # over packages it must FRESHLY install. Two runs burned by this:
+          #  - run 43710846307: hiplotlib (fresh, GitHub source) built before
+          #    flextable existed because the flextable -> export ->
+          #    hiplotlib path crossed export, which was cache-linked.
+          #  - run 46274438664: officer 0.7.9's post-install load test ran
+          #    before fresh textshaping 1.1.0 was installed, because the
+          #    officer -> ragg -> textshaping path crossed ragg (cached):
+          #    "there is no package called 'textshaping'".
+          # A package marked Cacheable = FALSE always belongs to the fresh
+          # install set, which restores the missing edges at the cost of one
+          # PPM binary install per restore. renv does not hash the Cacheable
+          # field and snapshot() derives records from installed DESCRIPTIONs,
+          # so the markers must be re-added after every snapshot.
+          #
+          # Marker set = BASE (explicit, cumulative — packages behind a known
+          # incident) ∪ detected. The detector diffs the previous lockfile
+          # (origin/main) against the new one: for every fresh package F
+          # whose fresh dependency G is reachable ONLY through cache-linked
+          # packages, those bridge packages are marked. Insert markers as
+          # one-line text edits rather than re-serializing the whole
+          # lockfile: full JSON round-trips either mangle structure
           # (jsonlite auto-unboxes length-1 dependency arrays; renv's own
-          # lockfile_write() corrupts R$Repositories) or reorder keys. The
-          # inserted line is validated by the lockfile-parse below.
-          lines <- readLines("renv.lock")
-          at <- grep('^\\s*"export": \\{\\s*$', lines)
-          if (length(at) != 1L) {
-            stop("expected exactly one 'export' record in renv.lock; found ", length(at))
+          # lockfile_write() corrupts R$Repositories) or reorder keys.
+          BASE <- c("export", "gdtools", "ragg", "bslib", "ggplot2",
+                    "htmlwidgets", "patchwork", "rmarkdown")
+          lock <- jsonlite::fromJSON("renv.lock", simplifyVector = FALSE)
+          all_names <- names(lock$Packages)
+
+          deps_of <- function(record) {
+            fields <- intersect(c("Depends", "Imports", "LinkingTo"), names(record))
+            x <- unlist(record[fields], use.names = FALSE)
+            x <- trimws(gsub("\\(.*$", "", as.character(x)))
+            unique(x[nzchar(x) & x != "R"])
           }
-          lines <- append(lines, "      \"Cacheable\": false,", after = at)
+          closure <- function(pkg, packages, allowed = NULL) {
+            seen <- character(0); frontier <- pkg
+            while (length(frontier)) {
+              cur <- frontier[1]; frontier <- frontier[-1]
+              if (cur %in% seen || is.null(packages[[cur]])) next
+              seen <- c(seen, cur)
+              nxt <- deps_of(packages[[cur]])
+              if (!is.null(allowed)) nxt <- intersect(nxt, allowed)
+              frontier <- c(frontier, setdiff(nxt, seen))
+            }
+            setdiff(seen, pkg)
+          }
+
+          prev <- tryCatch({
+            p <- jsonlite::fromJSON("/tmp/prev-renv.lock", simplifyVector = FALSE)
+            if (is.null(p$Packages)) NULL else p
+          }, error = function(e) NULL)
+          detected <- character(0)
+          if (is.null(prev)) {
+            message("no previous lockfile available; using BASE markers only")
+          } else {
+            fresh <- all_names[vapply(all_names, function(p) {
+              q <- prev$Packages[[p]]
+              is.null(q) || !identical(q$Version, lock$Packages[[p]]$Version)
+            }, logical(1))]
+            for (f in fresh) {
+              reach <- closure(f, lock$Packages)
+              fresh_reach <- intersect(reach, fresh)
+              via_fresh <- closure(f, lock$Packages, allowed = fresh)
+              missing <- setdiff(fresh_reach, via_fresh)
+              for (g in missing) {
+                bridges <- intersect(reach, setdiff(all_names, fresh))
+                hit <- bridges[vapply(bridges, function(c_)
+                  g %in% closure(c_, lock$Packages), logical(1))]
+                detected <- c(detected, hit)
+              }
+            }
+            detected <- sort(unique(detected))
+            message("detector: fresh=", length(fresh),
+                    ", marked=", if (length(detected)) paste(detected, collapse = ",") else "(none)")
+          }
+
+          markers <- sort(unique(intersect(c(BASE, detected), all_names)))
+          lines <- readLines("renv.lock")
+          for (pkg in markers) {
+            # A marker can only pre-exist if the snapshot input already
+            # carried one — skip rather than write a duplicate JSON key.
+            if (!is.null(lock$Packages[[pkg]]$Cacheable)) next
+            pat <- sprintf('^\\s*"%s": \\{\\s*$', pkg)
+            at <- grep(pat, lines)
+            if (length(at) != 1L) {
+              stop(sprintf("expected exactly one '%s' record in renv.lock; found %d",
+                           pkg, length(at)))
+            }
+            lines <- append(lines, '      "Cacheable": false,', after = at)
+          }
           writeLines(lines, "renv.lock")
 
           check <- jsonlite::fromJSON("renv.lock", simplifyVector = FALSE)
-          if (!identical(check$Packages$export$Cacheable, FALSE)) {
-            stop("Cacheable = FALSE was not persisted to renv.lock")
+          for (pkg in markers) {
+            if (!identical(check$Packages[[pkg]]$Cacheable, FALSE)) {
+              stop(sprintf("Cacheable = FALSE was not persisted for %s", pkg))
+            }
           }
-          cat("export Cacheable marker re-injected\n")
+          cat(sprintf("Cacheable markers re-injected for %d package(s): %s",
+                      length(markers), paste(markers, collapse = ", ")))
+          cat("\n")
           RS
 
       - name: Validate lockfile
