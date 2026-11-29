@@ -1,0 +1,125 @@
+name: Generate Python lock
+
+# Python counterpart of generate-renv-lock.yml (issue #306 B1 pattern).
+# requirements.txt carries only floor bounds, so every render resolved the
+# newest matching releases — one upstream major (e.g. scanpy or matplotlib)
+# could break renders with no lockfile to diff or roll back. This workflow
+# freezes a fresh resolution into requirements.lock (a pip constraints
+# file) and opens a PR, so the render environment is pinned exactly like
+# the R side and every change arrives as a reviewable diff.
+#
+# Render CI installs with
+#   pip install -r requirements.txt -c requirements.lock
+# so versions of everything the install pulls in are pinned, while new
+# packages added to requirements.txt between weekly refreshes still
+# resolve (unconstrained names are ignored by pip constraints).
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Sunday evening, ahead of the Monday 01:23 UTC full render.
+    - cron: '53 20 * * 0'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: generate-python-lock
+  cancel-in-progress: true
+
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+
+      # Always rebuild the PR branch from origin/main so the PR is a clean
+      # one-file delta (same rationale as generate-renv-lock.yml).
+      - name: Prepare lockfile branch
+        run: |
+          BRANCH="ci/python-lock-update"
+          git config user.name "$GITHUB_ACTOR"
+          git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B "$BRANCH" "origin/main"
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+        # No pip cache on purpose: the lock must reflect a fresh resolution
+        # of the current requirements.txt, never a cached environment.
+
+      - name: Install requirements (fresh resolution)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Write requirements.lock
+        run: |
+          pip freeze > requirements.lock
+          # The lock must pin every direct dependency; fail loudly otherwise.
+          python3 - <<'PY'
+          wanted = []
+          for line in open("requirements.txt"):
+              line = line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              name = line.split(";")[0]
+              for sep in (">=", "==", "<=", ">", "<", "~=", "!="):
+                  name = name.split(sep)[0]
+              name = name.split("[")[0].strip().lower().replace("-", "_")
+              if name:
+                  wanted.append(name)
+          pinned = {}
+          for line in open("requirements.lock"):
+              if "==" in line:
+                  name, ver = line.split("==", 1)
+                  pinned[name.strip().lower().replace("-", "_")] = ver.strip()
+          missing = [w for w in wanted if w not in pinned]
+          if missing:
+              raise SystemExit(f"requirements.lock missing pins for: {missing}")
+          print(f"requirements.lock pins {len(pinned)} packages; "
+                f"all {len(wanted)} direct deps covered")
+          PY
+
+      - name: Create or update lockfile PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BRANCH="ci/python-lock-update"
+
+          git add requirements.lock
+          if git diff --cached --quiet -- requirements.lock; then
+            echo "requirements.lock unchanged – nothing to commit"
+            exit 0
+          fi
+
+          git commit -m "chore: refresh requirements.lock [skip ci]"
+          # The branch is always rebuilt from origin/main above, so its
+          # history is disjoint from whatever the remote branch holds.
+          git push --force origin "$BRANCH"
+
+          if gh pr list --head "$BRANCH" --state open --json number -q '.[0].number' | grep -q .; then
+            echo "PR already open – pushed update"
+          else
+            gh pr create \
+              --base main --head "$BRANCH" \
+              --title "chore: refresh requirements.lock" \
+              --body "Automated Python lockfile refresh.
+
+          \`requirements.lock\` is a pip constraints file: a full \`pip freeze\`
+          of a fresh resolution of \`requirements.txt\`, in the same spirit as
+          \`renv.lock\` for the R side. Render CI installs with
+          \`pip install -r requirements.txt -c requirements.lock\`, so
+          transitive versions stop drifting between renders and every
+          version change arrives as a reviewable diff.
+
+          The lockfile is validated to pin every direct dependency before
+          this PR is opened.
+
+          🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+          fi
