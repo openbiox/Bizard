@@ -80,6 +80,33 @@ jobs:
         with:
           use-public-rspm: true
 
+      # ── Pin the PPM snapshot to an immutable dated URL ─────────
+      # setup-r's use-public-rspm points RSPM/RENV_CONFIG_REPOS_OVERRIDE
+      # at PPM's rolling "__linux__/<distro>/latest" index, which is a
+      # moving target: PMCMRplus 1.9.13 appeared on it at 21:30 and was
+      # rolled back to 1.9.12 by 22:18 on 2026-11-29 while CRAN kept
+      # serving 1.9.13 (runs 46292673432 / 46306188637 / 46312136413).
+      # Every layer below (pak install, both guards, snapshot, verify)
+      # and the render CI's restore must see the SAME immutable surface,
+      # so this workflow re-pins everything to a dated snapshot — PPM
+      # guarantees dated URLs stay available forever.
+      - name: Pin PPM to a dated snapshot
+        run: |
+          for back in 1 2 3; do
+            D=$(date -u -d "-${back} day" +%F)
+            URL="https://packagemanager.posit.co/cran/__linux__/resolute/${D}"
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 "$URL/src/contrib/PACKAGES")
+            if [ "$CODE" = "200" ]; then
+              echo "PPM snapshot pinned to $URL"
+              echo "RSPM=$URL" >> "$GITHUB_ENV"
+              echo "RENV_CONFIG_REPOS_OVERRIDE=$URL" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "$URL not available (HTTP $CODE); trying an older date"
+          done
+          echo "::warning::no dated PPM snapshot found; falling back to 'latest'"
+          exit 0
+
       # hiplotlib carries a git submodule pointing at
       # git@github.com:hiplot/rscheduler.git; runners have no SSH key, so
       # rewrite every SSH GitHub URL to HTTPS before any clone happens.
@@ -99,6 +126,21 @@ jobs:
         with:
           cache: false
           packages: 'deps::., any::renv, any::jsonlite'
+
+      # ── Enforce PPM versions for repository packages ─────────
+      # setup-r-dependencies' pak can resolve a package from CRAN when
+      # CRAN is ahead of PPM's "latest" snapshot (run 46286155968:
+      # PMCMRplus 1.9.13 from CRAN vs PPM 1.9.12), and the lockfile then
+      # pins a version the PPM-restorability check — and the render CI's
+      # PPM-restricted restore — cannot serve. Reinstall any package
+      # whose installed version is NEWER than PPM's index from PPM, so
+      # the snapshot pins exactly what PPM serves. Older-installed
+      # packages are left alone (Bioconductor alignment is the dedicated
+      # step below); packages absent from PPM entirely (Bioc, GitHub
+      # sources) are skipped by construction.
+      - name: Enforce PPM versions for repository packages
+        run: Rscript .github/scripts/enforce-ppm-versions.R
+
 
       # pak's dependency solve only installs LinkingTo packages when a
       # dependent package compiles from source; with PPM binaries nothing
@@ -144,6 +186,47 @@ jobs:
             )
           }
           RS
+
+      # ── Align Bioconductor packages with the render-time release ──
+      # pak installs Bioc packages from PPM's snapshot, which for new R
+      # versions lags the release BiocManager resolves (R 4.6.2: PPM =
+      # Bioc 3.23, BiocManager = Bioc 3.24). renv restores Bioc records
+      # through BiocManager at render time and falls back to the newest
+      # version when the pin is absent from that release — run
+      # 46284874455: the lockfile pinned AnnotationDbi 1.74.0, restore
+      # came back with 1.76.1, whose new dependency BiocBaseUtils is not
+      # on PPM, and the install aborted. Upgrading the installed Bioc
+      # packages to BiocManager's release here makes the snapshot pin
+      # exactly what renders can resolve. Only packages whose
+      # packageDescription Repository is Bioconductor are touched, so
+      # CRAN packages stay PPM-resolved (see the RcppArmadillo note in
+      # the LinkingTo step above).
+      - name: Align Bioconductor packages with render-time release
+        run: |
+          Rscript - <<'RS'
+          if (!requireNamespace("BiocManager", quietly = TRUE)) {
+            install.packages("BiocManager", repos = Sys.getenv("RSPM"))
+          }
+          pkgs <- rownames(installed.packages())
+          bioc <- pkgs[vapply(pkgs, function(p) {
+            repo <- packageDescription(p)$Repository
+            !is.null(repo) && grepl("Bioconductor", repo)
+          }, logical(1))]
+          message("Bioc packages installed from PPM snapshot: ", length(bioc))
+          if (length(bioc)) {
+            BiocManager::install(bioc, ask = FALSE, update = TRUE)
+          }
+          message("BiocManager release after alignment: ",
+                  tryCatch(as.character(BiocManager::version()),
+                           error = function(e) "unknown"))
+          RS
+
+      # Second PPM-enforcement pass: BiocManager::install(update = TRUE)
+      # in the alignment step above also refreshes CRAN dependencies
+      # (run 46292673432: PMCMRplus was re-upgraded 1.9.12 -> 1.9.13
+      # after the first pass), so re-align before anything is snapshotted.
+      - name: Enforce PPM versions after Bioc alignment
+        run: Rscript .github/scripts/enforce-ppm-versions.R
 
       # Smoke-test that the locked packages actually LOAD.  Installing is
       # not enough: a missing system library surfaces only at load time,
@@ -234,14 +317,56 @@ jobs:
           # force = FALSE keeps renv's pre-flight validation: snapshot
           # aborts when a required dependency is missing from the library
           # or a version requirement is unsatisfied.  The previous
-          # force = TRUE silently wrote an incomplete lockfile.
-          renv::snapshot(
-            project  = ".",
-            lockfile = "renv.lock",
-            packages = packages,
-            library  = library,
-            prompt   = FALSE,
-            force    = FALSE
+          # force = TRUE silently wrote an incomplete lockfile (the
+          # completeness itself is guaranteed by the `library` argument
+          # above).
+          #
+          # EXCEPTION — the Bioconductor-release check false-positives for
+          # this workflow: pak installs Bioc packages from PPM's release
+          # snapshot while BiocManager may resolve a different release for
+          # the runner's R version, and renv then flags every Bioc package
+          # as "from a different Bioconductor release" (run 46276607215,
+          # 70 packages). The lockfile pins the exact installed versions
+          # regardless, and the PPM-restorability check below validates
+          # availability — so ONLY that one failure class is tolerated,
+          # and only when it is the sole problem: every abort bullet in
+          # the message must be a Bioc-release complaint. Missing
+          # dependencies or incompatible versions still abort.
+          # CRITICAL: renv's snapshot resolves records through
+          # options("repos") and prefers the newest version across them.
+          # With the default CRAN in the list, an ephemeral CRAN release
+          # gets recorded that PPM cannot serve — run 46299227560:
+          # PMCMRplus 1.9.13 recorded from CRAN at 20:17, gone from CRAN
+          # hours later, never served by PPM; the PPM-restorability check
+          # then rightly failed. Point the CRAN entry at PPM so
+          # "Repository: CRAN" lookups resolve PPM-exact versions (the
+          # guards above keep the installed library PPM-exact as well).
+          repos_url <- Sys.getenv("RSPM")
+          if (nzchar(repos_url)) options(repos = c(CRAN = repos_url))
+
+          do_snapshot <- function(force) {
+            renv::snapshot(
+              project  = ".",
+              lockfile = "renv.lock",
+              packages = packages,
+              library  = library,
+              prompt   = FALSE,
+              force    = force
+            )
+          }
+          tryCatch(
+            do_snapshot(FALSE),
+            error = function(e) {
+              bullets <- grep("^- ", strsplit(conditionMessage(e), "\n")[[1]],
+                              value = TRUE)
+              if (!length(bullets) ||
+                  !all(grepl("different Bioconductor release", bullets, fixed = TRUE))) {
+                stop(e)
+              }
+              message("Bioconductor-release check is the only failing validator ",
+                      "(known PPM-snapshot false positive); retrying force = TRUE")
+              do_snapshot(TRUE)
+            }
           )
 
           # ── Re-inject Cacheable: FALSE markers ──────────────────
@@ -349,6 +474,20 @@ jobs:
           cat("\n")
           RS
 
+      # ── Reconcile lockfile records with the dated PPM index ──
+      # renv::snapshot's record resolution can consult surfaces beyond
+      # the PPM-enforcement guards (run 46306188637: PMCMRplus recorded
+      # at CRAN's 1.9.13 while PPM served 1.9.12, failing the verify).
+      # Align every Repository-source record to the dated index — the
+      # exact surface the verify step and the render CI restore from —
+      # and rewrite R.Repositories to the dated snapshot so the render's
+      # restore keeps getting PPM binaries.
+      - name: Reconcile lockfile with the dated PPM index
+        run: |
+          Rscript -e 'idx <- available.packages(repos = Sys.getenv("RENV_CONFIG_REPOS_OVERRIDE"), type = "source"); out <- data.frame(pkg = rownames(idx), version = unname(idx[, "Version"])); write.table(out, "/tmp/ppm-versions.csv", row.names = FALSE, quote = FALSE, sep = ",")'
+          python3 .github/scripts/reconcile-lockfile-ppm.py \
+            renv.lock /tmp/ppm-versions.csv "$RENV_CONFIG_REPOS_OVERRIDE"
+
       - name: Validate lockfile
         run: |
           Rscript -e '
@@ -383,7 +522,6 @@ jobs:
               !r$Package %in% standard
           }, lock$Packages)
 
-          idx <- available.packages(repos = ppm, type = "source")
           check_url <- function(url) {
             status <- suppressWarnings(system2(
               "curl",
@@ -394,32 +532,57 @@ jobs:
             identical(tail(status, 1), "200")
           }
 
-          failures <- character()
-          archived <- 0L
-          for (r in records) {
-            pkg <- r$Package
-            ver <- r$Version
-            if (pkg %in% rownames(idx) &&
-                identical(unname(idx[pkg, "Version"]), ver)) {
-              next
+          # One availability pass over the records. available.packages()
+          # hits PPM's rolling "latest" index, which is served by a cluster
+          # whose backends can briefly disagree on the newest CRAN release
+          # (run 46306188637: the guards and the snapshot saw PMCMRplus
+          # 1.9.13 within the same minute, the verify query landed on a
+          # backend still serving 1.9.12). Retry the whole pass a few
+          # times before declaring a real failure.
+          check_pass <- function() {
+            idx <- available.packages(repos = ppm, type = "source")
+            failures <- character()
+            archived <- 0L
+            for (r in records) {
+              pkg <- r$Package
+              ver <- r$Version
+              if (pkg %in% rownames(idx) &&
+                  identical(unname(idx[pkg, "Version"]), ver)) {
+                next
+              }
+              urls <- c(
+                sprintf("%s/src/contrib/%s_%s.tar.gz", ppm, pkg, ver),
+                sprintf("%s/src/contrib/Archive/%s/%s_%s.tar.gz", ppm, pkg, pkg, ver)
+              )
+              if (any(vapply(urls, check_url, logical(1)))) {
+                archived <- archived + 1L
+              } else {
+                failures <- c(failures, sprintf("%s %s", pkg, ver))
+              }
             }
-            urls <- c(
-              sprintf("%s/src/contrib/%s_%s.tar.gz", ppm, pkg, ver),
-              sprintf("%s/src/contrib/Archive/%s/%s_%s.tar.gz", ppm, pkg, pkg, ver)
-            )
-            if (any(vapply(urls, check_url, logical(1)))) {
-              archived <- archived + 1L
-            } else {
-              failures <- c(failures, sprintf("%s %s", pkg, ver))
-            }
+            list(failures = failures, archived = archived,
+                 records = length(records), idx = idx)
           }
 
-          message("PPM check: ", length(records), " repository packages; ",
-                  archived, " served from the archive")
-          if (length(failures) > 0) {
+          attempt <- 0L
+          max_attempts <- 3L
+          repeat {
+            attempt <- attempt + 1L
+            res <- check_pass()
+            if (length(res$failures) == 0L || attempt >= max_attempts) break
+            message("PPM availability check failed for ",
+                    length(res$failures), " package(s) on attempt ", attempt,
+                    " (PPM backend skew / ingest lag); retrying in 30 s: ",
+                    paste(res$failures, collapse = ", "))
+            Sys.sleep(30)
+          }
+
+          message("PPM check: ", res$records, " repository packages; ",
+                  res$archived, " served from the archive")
+          if (length(res$failures) > 0) {
             stop(
               "PPM cannot serve these locked versions:\n  ",
-              paste(failures, collapse = "\n  "),
+              paste(res$failures, collapse = "\n  "),
               "\nWait for PPM to ingest the release, then re-run this workflow."
             )
           }
