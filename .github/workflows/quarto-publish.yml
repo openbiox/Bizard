@@ -183,6 +183,24 @@ jobs:
         if: inputs.force_full_rebuild == true
         run: rm -rf _freeze
 
+      # ── Baseline fingerprint for the save-skip decision ──────
+      # Hash every freeze file's content. Compared before the save step
+      # below: when the tree is unchanged from what was restored, saving
+      # a new sha-keyed entry would only duplicate ~366 MB — the
+      # restore-keys prefix makes future runs find the existing entry
+      # anyway. Days with several pushes previously produced one
+      # near-identical full copy per push (six entries on 2026-11-30
+      # alone), pushing the 10 GB repo pool to its limit.
+      - name: Fingerprint freeze (baseline)
+        run: |
+          if [ -d "_freeze" ] && [ -n "$(find _freeze -type f -print -quit 2>/dev/null)" ]; then
+            find _freeze -type f -print0 | sort -z | xargs -0 sha256sum \
+              | sha256sum | cut -d' ' -f1 > /tmp/freeze-baseline.txt
+          else
+            echo "empty" > /tmp/freeze-baseline.txt
+          fi
+          echo "freeze baseline: $(cat /tmp/freeze-baseline.txt)"
+
       - name: Report freeze cache status
         id: freeze-check
         run: |
@@ -295,12 +313,44 @@ jobs:
           git add DESCRIPTION requirements.txt Julia/Project.toml
           git commit -m 'chore: update dependencies [skip ci]' || echo "No changes to commit"
           git push origin || echo "No changes to push"
-      # ── Save freeze cache (ALWAYS – even on failure) ─────────
-      # This is the key to reducing wasted work across consecutive
-      # failed builds. Even if the render fails on file #400,
-      # files #1-#399 have their freeze saved for the next run.
-      - name: Save freeze cache
+      # ── Save freeze cache (on change; main pushes only) ──────
+      # Still saves partial progress when a build fails mid-way (the
+      # fingerprint below then differs from the baseline). Skipped when:
+      #  - the freeze content is identical to what was restored — a new
+      #    sha-keyed entry would duplicate ~366 MB that restore-keys
+      #    prefix matching makes redundant; or
+      #  - the event is pull_request: caches saved on a PR merge ref are
+      #    visible only to that same PR (same rationale as the restore-
+      #    only renv cache for PRs), so every such entry was dead weight
+      #    in the shared 10 GB pool, evicting the entries warm builds
+      #    depend on.
+      - name: Decide whether to save freeze cache
         if: always()
+        id: freeze-save-decision
+        run: |
+          BASE=$(cat /tmp/freeze-baseline.txt 2>/dev/null || echo "empty")
+          if [ -d "_freeze" ] && [ -n "$(find _freeze -type f -print -quit 2>/dev/null)" ]; then
+            NOW=$(find _freeze -type f -print0 | sort -z | xargs -0 sha256sum \
+              | sha256sum | cut -d' ' -f1)
+          else
+            NOW="empty"
+          fi
+          if [ "$BASE" != "empty" ] && [ "$NOW" = "$BASE" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "freeze unchanged since restore — skipping cache save"
+          elif [ "$BASE" = "empty" ] && [ "$NOW" = "empty" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "no freeze restored and none produced — nothing to save"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "freeze changed (baseline: ${BASE:0:12}…, now: ${NOW:0:12}…) — will save"
+          fi
+
+      - name: Save freeze cache
+        if: >-
+          always() &&
+          github.event_name != 'pull_request' &&
+          steps.freeze-save-decision.outputs.skip != 'true'
         uses: actions/cache/save@v6
         with:
           path: _freeze
