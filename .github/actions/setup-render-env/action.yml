@@ -65,6 +65,37 @@ runs:
       with:
         use-public-rspm: true
 
+    # ── Pin restore repositories to the lockfile's PPM snapshot ──
+    # generate-renv-lock.yml resolves and validates every pin against an
+    # IMMUTABLE dated PPM snapshot and records that URL in renv.lock's
+    # R.Repositories. setup-r's use-public-rspm sets
+    # RENV_CONFIG_REPOS_OVERRIDE to the rolling "latest" index, whose
+    # newest edge moves under the lockfile (PMCMRplus 1.9.13 was
+    # ingested and rolled back within a day). Restoring from the same
+    # dated snapshot the lockfile was built against makes every pin
+    # resolvable forever.
+    - name: Pin restore repositories to the lockfile's PPM snapshot
+      shell: bash
+      run: |
+        URL=$(python3 - <<'PY'
+        import json
+        try:
+            lk = json.load(open("renv.lock"))
+            for repo in lk.get("R", {}).get("Repositories", []):
+                if "packagemanager.posit.co" in repo.get("URL", ""):
+                    print(repo["URL"])
+                    break
+        except Exception as exc:
+            print(f"::warning::could not read the lockfile's repository URL: {exc}")
+        PY
+        )
+        if [ -n "$URL" ]; then
+          echo "Pinning renv restore repositories to $URL"
+          echo "RENV_CONFIG_REPOS_OVERRIDE=$URL" >> "$GITHUB_ENV"
+        else
+          echo "::warning::no PPM URL in renv.lock; keeping setup-r's repository override"
+        fi
+
     # ── R dependencies via renv (issue #306, B1) ─────────────
     # renv.lock pins the exact versions resolved from DESCRIPTION by
     # generate-renv-lock.yml, and setup-renv keys its package cache on
@@ -162,37 +193,6 @@ runs:
         # See the pull-request branch above: the post-install load test
         # races dependency installs through cache-linked intermediaries.
         RENV_INSTALL_TEST_LOAD: false
-
-    # ── Pin restore repositories to the lockfile's PPM snapshot ──
-    # generate-renv-lock.yml resolves and validates every pin against an
-    # IMMUTABLE dated PPM snapshot and records that URL in renv.lock's
-    # R.Repositories. setup-r's use-public-rspm sets
-    # RENV_CONFIG_REPOS_OVERRIDE to the rolling "latest" index, whose
-    # newest edge moves under the lockfile (PMCMRplus 1.9.13 was
-    # ingested and rolled back within a day). Restoring from the same
-    # dated snapshot the lockfile was built against makes every pin
-    # resolvable forever.
-    - name: Pin restore repositories to the lockfile's PPM snapshot
-      shell: bash
-      run: |
-        URL=$(python3 - <<'PY'
-        import json
-        try:
-            lk = json.load(open("renv.lock"))
-            for repo in lk.get("R", {}).get("Repositories", []):
-                if "packagemanager.posit.co" in repo.get("URL", ""):
-                    print(repo["URL"])
-                    break
-        except Exception as exc:
-            print(f"::warning::could not read the lockfile's repository URL: {exc}")
-        PY
-        )
-        if [ -n "$URL" ]; then
-          echo "Pinning renv restore repositories to $URL"
-          echo "RENV_CONFIG_REPOS_OVERRIDE=$URL" >> "$GITHUB_ENV"
-        else
-          echo "::warning::no PPM URL in renv.lock; keeping setup-r's repository override"
-        fi
 
     # ── Resolve project renv library for workers ─────────────
     # Workers pre-render inside an isolated clone of the repo, so renv's
