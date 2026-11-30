@@ -123,14 +123,58 @@ jobs:
 
       # ── 4. Detect changed QMD files ─────────────────────────────────────────
       # Skipped when specific_files were passed via workflow_dispatch input.
+      # API/git based (same approach as pr-review.yml's format-check):
+      # tj-actions/changed-files was dropped from the supply chain — it is
+      # a third-party action pinned by tag (it had a tagged-version
+      # compromise in 2025, CVE-2025-30066) and this workflow runs with
+      # contents:write, while pr-review.yml already moved to pulls.listFiles.
       - name: Detect changed QMD files
         id: changed-files
         if: steps.ctx.outputs.specific_files == ''
-        uses: tj-actions/changed-files@v47.0.6
+        uses: actions/github-script@v9
         with:
-          files: |
-            **.qmd
-            **.Qmd
+          script: |
+            const isQmd = (f) => f.toLowerCase().endsWith('.qmd');
+
+            if (context.eventName === 'pull_request') {
+              // Paginated pulls.listFiles; untrusted-PR safe (read-only API).
+              let files = [], page = 1;
+              for (;;) {
+                const { data } = await github.rest.pulls.listFiles({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  pull_number: context.payload.pull_request.number,
+                  per_page: 100, page,
+                });
+                files = files.concat(data);
+                if (data.length < 100) break;
+                page += 1;
+              }
+              const qmds = files
+                .filter(f => isQmd(f.filename) && f.status !== 'removed')
+                .map(f => f.filename);
+              core.setOutput('any_changed', String(qmds.length > 0));
+              core.setOutput('all_changed_files', qmds.join(' '));
+              return;
+            }
+
+            // push / workflow_dispatch: diff via git (checkout is fetch-depth: 0).
+            // Dispatched runs resolve their PR context above (pr_number) or fall
+            // back to the tip commit. A force-pushed-away base yields an empty
+            // list (fail-soft, same as a failed third-party diff would).
+            const { execSync } = require('child_process');
+            let base = context.payload.before || `${context.sha}~1`;
+            let qmds = [];
+            try {
+              const out = execSync(
+                `git diff --name-only --diff-filter=ACMR ${base} ${context.sha} -- '*.qmd' '*.Qmd' || true`,
+                { encoding: 'utf8' }
+              );
+              qmds = out.trim().split('\n').filter(Boolean);
+            } catch (e) {
+              core.warning(`Could not diff against ${base}: ${e.message}`);
+            }
+            core.setOutput('any_changed', String(qmds.length > 0));
+            core.setOutput('all_changed_files', qmds.join(' '));
 
       # ── 5. Resolve the final list of files to process ───────────────────────
       - name: Resolve files to process
