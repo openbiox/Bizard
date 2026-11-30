@@ -74,6 +74,19 @@ jobs:
           rm -rf _freeze
           echo "🗑️ Freeze cache cleared – full rebuild will execute all files"
 
+      # Baseline for the save-skip decision below — captured BEFORE the
+      # render, so a nightly that leaves the freeze byte-identical to the
+      # restored cache skips both saves instead of writing two ~366 MB
+      # duplicate entries into the shared pool.
+      - name: Fingerprint freeze (baseline)
+        run: |
+          if [ -d "_freeze" ] && [ -n "$(find _freeze -type f -print -quit 2>/dev/null)" ]; then
+            find _freeze -type f -print0 | sort -z | xargs -0 sha256sum \
+              | sha256sum | cut -d' ' -f1 > /tmp/freeze-baseline.txt
+          else
+            echo "empty" > /tmp/freeze-baseline.txt
+          fi
+
       - name: Report freeze cache status
         run: |
           if [ -d "_freeze" ]; then
@@ -158,18 +171,42 @@ jobs:
           echo "=== Final Disk Usage ==="
           df -h
 
-      # ── Save freeze cache (ALWAYS – even on failure) ─────────
-      # Use the same "freeze-<OS>-" prefix as the main workflow so that the
-      # main workflow's restore-keys can find this nightly-built cache.
-      # The weekly date in the key limits cache growth to ~7 entries (GitHub
-      # evicts cache entries unused for more than 7 days).  The run_attempt
-      # suffix makes each attempt within a week a distinct immutable entry.
+      # ── Save freeze cache (on change; guarded by fingerprint) ──
+      # Same "freeze-<OS>-" prefix as the main workflow so its
+      # restore-keys can find this nightly-built cache. The weekly date
+      # in the key limits cache growth to ~7 entries (GitHub evicts
+      # entries unused for more than 7 days); the run_attempt suffix
+      # makes each attempt within a week a distinct immutable entry.
+      # Both saves are skipped when the freeze content is unchanged from
+      # what was restored — a nightly that rendered nothing new would
+      # otherwise write two ~366 MB duplicate entries into the shared
+      # 10 GB pool every week.
+      - name: Decide whether to save freeze cache
+        if: always()
+        id: freeze-save-decision
+        run: |
+          BASE=$(cat /tmp/freeze-baseline.txt 2>/dev/null || echo "empty")
+          if [ -d "_freeze" ] && [ -n "$(find _freeze -type f -print -quit 2>/dev/null)" ]; then
+            NOW=$(find _freeze -type f -print0 | sort -z | xargs -0 sha256sum \
+              | sha256sum | cut -d' ' -f1)
+          else
+            NOW="empty"
+          fi
+          if { [ "$BASE" != "empty" ] && [ "$NOW" = "$BASE" ]; } \
+             || { [ "$BASE" = "empty" ] && [ "$NOW" = "empty" ]; }; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "freeze unchanged or empty — skipping cache save"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "freeze changed — will save"
+          fi
+
       - name: Get weekly date for cache key
         id: date
         run: echo "week=$(date -u +'%Y-W%V')" >> "$GITHUB_OUTPUT"
 
       - name: Save freeze cache
-        if: always()
+        if: always() && steps.freeze-save-decision.outputs.skip != 'true'
         uses: actions/cache/save@v6
         with:
           path: _freeze
@@ -178,7 +215,7 @@ jobs:
       # Also save under the shared prefix so both the main workflow and the
       # next nightly run can restore from it via the "freeze-<OS>-" prefix.
       - name: Save freeze cache (shared key)
-        if: always()
+        if: always() && steps.freeze-save-decision.outputs.skip != 'true'
         uses: actions/cache/save@v6
         with:
           path: _freeze
