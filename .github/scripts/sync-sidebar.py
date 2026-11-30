@@ -66,7 +66,27 @@ EXCLUDED_PATHS = {
 SECTION_RE = re.compile(r"^      - section:")
 TOP_LEVEL_ITEM_RE = re.compile(r"^      - text:")
 HREF_RE = re.compile(r"href:\s*\"?(\S+\.qmd)\"?")
+TEXT_RE = re.compile(r'- text:\s*"([^"]*)"')
 CONTENTS_BLOCK_RE = re.compile(r"^    contents:\n(.*?)^format:", re.M | re.S)
+
+# Display labels that legitimately repeat ACROSS sidebar sections: the same
+# chart type is taught by several tutorials (Distribution/Histogram.qmd and
+# Hiplot/088-histogram.qmd, ...). A repeat not in this set — or any repeat
+# WITHIN one section — is treated as a copy-paste labelling bug by --check.
+# Origin: an audit found "PCAtools" pointing at Hiplot/138-pie-3d.qmd (the
+# 136-pcatools title pasted onto a neighbouring entry) and three MAP labels
+# ("Oceania/Antarc Map", "South America Map", "UK …") shifted onto the wrong
+# hrefs, all invisible to the href-based sync checks.
+LEGITIMATE_DUPLICATE_LABELS = {
+    "Histogram",         # Distribution/Histogram.qmd, Hiplot/088-histogram.qmd
+    "Heatmap",           # Correlation/Heatmap.qmd, Hiplot/086-heatmap.qmd
+    "Circular Barplot",  # Ranking/CircularBarplot.qmd, Hiplot/023-circular-barplot.qmd
+    "Treemap",           # Composition/Treemap.qmd, Hiplot/173-treemap.qmd
+    "Dendrogram",        # Composition/Dendrogram.qmd, Hiplot/037-dendrogram.qmd
+    "Streamgraph",       # DataOverTime/Streamgraph.qmd, Hiplot/168-streamgraph.qmd
+    "Nomogram",          # Clinics/Nomogram.qmd, Hiplot/131-nomogram.qmd
+    "Calibration Curve", # Clinics/CalibrationPlot.qmd, Hiplot/018-calibration-curve.qmd
+}
 
 # Indentation of appended entries, matching the existing section contents.
 ENTRY_INDENT = " " * 10
@@ -115,6 +135,80 @@ def parse_sidebar(text):
             current["hrefs"].append(path)
             current["insert_after"] = i
     return lines, sections, linked, known
+
+
+def collect_labelled_entries(text):
+    """Return [(label, href, section_index)] for every active sidebar entry.
+
+    A `- text:` line is paired with the `href:` line that follows it; the
+    section index increments on each `- section:` line (top-level entries
+    before the first section get -1). Commented-out lines are skipped.
+    """
+    block = CONTENTS_BLOCK_RE.search(text)
+    if block is None:
+        return []
+    eol = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(eol)
+    start = text[: block.start(1)].count("\n")
+    end = text[: block.end(1)].count("\n")
+
+    entries = []
+    pending_label = None
+    section_idx = -1
+    for i in range(start, end):
+        line = lines[i]
+        if line.lstrip().startswith("#"):
+            continue
+        if SECTION_RE.match(line):
+            section_idx += 1
+            pending_label = None
+            continue
+        if TOP_LEVEL_ITEM_RE.match(line):
+            pending_label = None  # top-level links carry icons; not chart labels
+            continue
+        label_match = TEXT_RE.search(line)
+        href_match = HREF_RE.search(line)
+        if label_match is not None and href_match is not None:
+            entries.append((label_match.group(1), href_match.group(1), section_idx))
+        elif label_match is not None:
+            pending_label = label_match.group(1)
+        elif href_match is not None and pending_label is not None:
+            if not line.lstrip().startswith("#"):
+                entries.append((pending_label, href_match.group(1), section_idx))
+            pending_label = None
+    return entries
+
+
+def audit_labels(entries):
+    """Flag copy-paste label bugs. Returns a list of problem descriptions.
+
+    Two rules (see LEGITIMATE_DUPLICATE_LABELS for rationale):
+      1. the same label twice inside ONE sidebar section — always a bug;
+      2. the same label repeated across sections without being allowlisted.
+    """
+    problems = []
+    by_section = {}
+    for label, href, sidx in entries:
+        by_section.setdefault(sidx, []).append((label, href))
+    for sidx in sorted(by_section):
+        seen = {}
+        for label, href in by_section[sidx]:
+            if label in seen:
+                problems.append(
+                    f'duplicate label "{label}" within one sidebar section: '
+                    f'{seen[label]} vs {href}'
+                )
+            seen[label] = href
+    counts = {}
+    for label, href, _ in entries:
+        counts.setdefault(label, []).append(href)
+    for label, hrefs in counts.items():
+        if len(hrefs) > 1 and label not in LEGITIMATE_DUPLICATE_LABELS:
+            problems.append(
+                f'label "{label}" repeats across sections without allowlisting: '
+                + ", ".join(hrefs)
+            )
+    return problems
 
 
 def scan_chart_dirs(root):
@@ -206,10 +300,13 @@ def main():
             print(f"OUT OF SYNC: {path} needs manual placement ({reason})")
         for href in broken:
             print(f"OUT OF SYNC: sidebar links missing file {href}")
-        if auto or manual or broken:
+        label_problems = audit_labels(collect_labelled_entries(text))
+        for problem in label_problems:
+            print(f"OUT OF SYNC: {problem}")
+        if auto or manual or broken or label_problems:
             print(
                 f"--check failed: {len(auto)} missing, {len(manual)} manual, "
-                f"{len(broken)} broken link(s)"
+                f"{len(broken)} broken link(s), {len(label_problems)} label problem(s)"
             )
             return 1
         print(f"sidebar is in sync with disk ({len(linked)} linked pages)")
