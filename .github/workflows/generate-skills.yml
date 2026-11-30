@@ -16,10 +16,6 @@ on:
         description: 'PR number (for command-triggered runs)'
         required: false
         default: ''
-      offline:
-        description: 'Use offline mode (no LLM API)'
-        required: false
-        default: 'false'
 
 permissions:
   contents: write
@@ -64,24 +60,21 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
-        run: pip install openai
-
+      # No pip installs needed: --offline never imports openai (the import
+      # sits inside the LLM generator class) and uses only the stdlib.
       - name: Generate unified SKILL.md
-        env:
-          AI_Model_API_KEY: ${{ secrets.AI_Model_API_KEY }}
-          AI_Model_BASE_URL: ${{ secrets.AI_Model_BASE_URL }}
-          AI_Model_Name: ${{ secrets.AI_Model_Name }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
-          ARGS="--base-url https://openbiox.github.io/Bizard/ --verbose"
-
-          # Check if offline mode is requested
-          if [ "${{ inputs.offline }}" = "true" ]; then
-            ARGS="${ARGS} --offline"
-          fi
-
-          python .github/scripts/generate_skills.py ${ARGS}
+          # Always rule-based (--offline). The unified SKILL.md consumes only
+          # each tutorial's category, language, and the tutorial count — and
+          # in LLM mode those come from the SAME detect_category() /
+          # detect_language() calls as offline mode, so the LLM-generated
+          # text never reaches the artifact. The previous LLM-mode runs made
+          # ~520 API calls (7-10 min wall time + API cost) per content push
+          # to produce output that generate_unified_skill() discards.
+          python .github/scripts/generate_skills.py \
+            --offline \
+            --base-url https://openbiox.github.io/Bizard/ \
+            --verbose
 
       - name: Check for changes
         id: git-check
