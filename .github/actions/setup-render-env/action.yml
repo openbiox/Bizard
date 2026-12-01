@@ -243,11 +243,30 @@ runs:
         echo "Project renv library: $LIB_PATH"
 
     # ── Python Setup ─────────────────────────────────────────
+    # pip cache: restore-only on pull requests. A cache saved on a PR
+    # merge ref is visible only to that same PR — the same rationale as
+    # the restore-only renv cache above — so letting setup-python save it
+    # on every PR run just parks ~266 MB of dead weight in the shared
+    # 10 GB pool until the 7-day LRU evicts it.
+    - name: Restore pip cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.cache/pip
+        key: pip-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements.txt', 'requirements.lock') }}
+        restore-keys: |
+          pip-${{ runner.os }}-${{ runner.arch }}-
+
     - name: Set up Python
       uses: actions/setup-python@v7
       with:
         python-version: '3.11'
-        cache: 'pip'
+
+    - name: Save pip cache
+      if: github.event_name != 'pull_request'
+      uses: actions/cache/save@v6
+      with:
+        path: ~/.cache/pip
+        key: pip-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('requirements.txt', 'requirements.lock') }}
 
     - name: Install Python dependencies
       shell: bash
@@ -281,14 +300,23 @@ runs:
       with:
         version: '1'
 
-    - name: Cache Julia packages
+    # Julia package cache: restore on every run, save only off pull
+    # requests — same PR-scope dead-weight rationale as the pip cache.
+    - name: Restore Julia package cache
       if: steps.setup-julia.outcome == 'success'
-      uses: actions/cache@v6
+      uses: actions/cache/restore@v6
       with:
         path: ~/.julia
         key: julia-packages-${{ runner.os }}-${{ hashFiles('Julia/Project.toml') }}
         restore-keys: |
           julia-packages-${{ runner.os }}-
+
+    - name: Save Julia package cache
+      if: steps.setup-julia.outcome == 'success' && github.event_name != 'pull_request'
+      uses: actions/cache/save@v6
+      with:
+        path: ~/.julia
+        key: julia-packages-${{ runner.os }}-${{ hashFiles('Julia/Project.toml') }}
 
     - name: Install Julia packages
       if: steps.setup-julia.outcome == 'success'
