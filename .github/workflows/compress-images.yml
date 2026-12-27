@@ -1,33 +1,113 @@
 name: Compress Images
 
+# Compression runs once when image changes land on main, plus manual
+# dispatch. Pull requests touching the optimizer itself run a
+# self-contained fixture test instead (no writes, no full-tree pass).
+#
+# Deliberately NO schedule: the old weekly full-tree pass re-ran pngquant
+# on already-palettized PNGs, collapsing their palettes a little more
+# every week (generation loss), and re-encoded JPEGs: at --max=90 every
+# pass touched a few more files. scripts/compress-images.sh is now
+# idempotent (lossy quantization only for truecolor PNGs, lossless-only
+# for everything else, smaller-only write-back), so there is nothing a
+# periodic re-run can add.
+#
+# The old pull_request trigger committed on a detached merge ref, so its
+# `git push` always failed silently and only burned CI minutes. Image
+# PRs are compressed by the push-to-main run after merge.
+
 on:
   pull_request:
     paths:
+      - 'scripts/compress-images.sh'
+      - 'scripts/test-compress-images.py'
+      - '.github/workflows/compress-images.yml'
+  push:
+    branches: [main]
+    paths:
       - 'images/**'
-  # Weekly full pass: existing images were never bulk-optimized, and the
-  # PR trigger alone only covers newly added images.
-  schedule:
-    - cron: '41 3 * * 0'
   workflow_dispatch:
 
+concurrency:
+  # Own group, not the shared main-housekeeping-* one: GitHub keeps only
+  # one pending run per group, so a burst of unrelated housekeeping
+  # pushes could silently drop a pending compression. Cross-workflow
+  # push races are handled by the rebase/retry loop below.
+  group: compress-images-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  compress:
+  test-script:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install compression tools and Pillow
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pngquant optipng jpegoptim python3-pil
+
+      - name: Test optimizer idempotence and losslessness
+        run: python3 scripts/test-compress-images.py
+
+  compress:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
 
       - name: Install compression tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq pngquant optipng jpegoptim
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pngquant optipng jpegoptim
 
       - name: Compress images
         run: bash scripts/compress-images.sh images/
 
       - name: Commit compressed images
         run: |
-          git config --local user.name "$GITHUB_ACTOR"
-          git config --local user.email "$GITHUB_ACTOR@users.noreply.github.com"
-          git add images/
-          git commit -m 'chore: compress images' || echo "No changes to commit"
-          git push || echo "No changes to push"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name  "github-actions[bot]"
+          git add -u -- images/
+          if git diff --cached --quiet -- images/; then
+            echo "No image changes to commit."
+            exit 0
+          fi
+          git commit -m 'chore: compress images'
+          # Other housekeeping workflows and human merges can advance main
+          # while this job runs. Rebase and retry the push; regenerate the
+          # compression if the rebase conflicts or new images arrived.
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:${{ github.ref_name }}"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Unable to push compressed images after three attempts"
+              exit 1
+            fi
+            git fetch origin "${{ github.ref_name }}"
+            if git rebase "origin/${{ github.ref_name }}"; then
+              bash scripts/compress-images.sh images/
+              git add -u -- images/
+              if ! git diff --cached --quiet -- images/; then
+                git commit --amend --no-edit
+              fi
+            else
+              git rebase --abort || true
+              git reset --hard "origin/${{ github.ref_name }}"
+              bash scripts/compress-images.sh images/
+              git add -u -- images/
+              if git diff --cached --quiet -- images/; then
+                echo "No image changes to commit after rebase onto latest ${GITHUB_REF_NAME}."
+                exit 0
+              fi
+              git commit -m 'chore: compress images'
+            fi
+          done
