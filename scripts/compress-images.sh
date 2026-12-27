@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# compress-images.sh — Idempotent, quality-safe image optimization for Bizard
+# compress-images.sh — Idempotent, near-lossless image optimization for Bizard
 #
 # Design invariants (see also .github/workflows/compress-images.yml):
 #   1. Lossy palette quantization (pngquant) runs ONLY on truecolor PNGs
 #      (IHDR color type 2 = RGB, 6 = RGBA). pngquant writes an indexed PNG
 #      (color type 3); later runs skip lossy quantization for it and only
-#      apply lossless optipng, so a palette is never shrunk twice.
-#   2. JPEG optimization is purely lossless (jpegoptim --strip-all, no
-#      --max): decoded pixels stay bit-identical and one pass converges.
+#      apply lossless optipng, so a palette is never shrunk twice. This
+#      one-time pass is lossy by design (within PNG_QUALITY); semi-
+#      transparent alpha may also be quantized.
+#   2. JPEG optimization is lossless and metadata-preserving: jpegoptim
+#      runs without --max / --strip-*, so decoded pixels stay bit-identical,
+#      EXIF orientation and ICC profiles survive, and one pass converges.
 #   3. A file is replaced only when the final result is strictly smaller;
 #      otherwise the original bytes are restored. PNG dimensions are
-#      verified unchanged.
+#      verified unchanged and optipng failures restore the original.
 #   4. Running the script twice is a no-op: the second pass changes nothing.
 #   5. Files are classified by magic bytes, not by extension.
 #
@@ -57,6 +60,9 @@ file_kind() {
 }
 
 png_colortype() {
+    if [ "$(file_size "$1")" -lt 26 ]; then
+        return 0
+    fi
     od -An -tu1 -j25 -N1 "$1" | tr -d ' '
 }
 
@@ -110,9 +116,15 @@ process_png() {
         png_other_lossless=$((png_other_lossless + 1))
     fi
 
-    optipng -quiet -o2 "$file" >/dev/null 2>&1 || true
+    local opti_rc=0
+    optipng -quiet -o2 "$file" >/dev/null 2>&1 || opti_rc=$?
 
-    if ! cmp -s <(head -c 24 "$backup") <(head -c 24 "$file"); then
+    if [ "$opti_rc" -ne 0 ]; then
+        cp -p "$backup" "$file"
+        echo "  ! optipng error (exit $opti_rc), restored original: $file" >&2
+        failed=$((failed + 1))
+        after=$before
+    elif ! cmp -s <(head -c 24 "$backup") <(head -c 24 "$file"); then
         cp -p "$backup" "$file"
         echo "  ! PNG dimensions changed, restored original: $file" >&2
         failed=$((failed + 1))
@@ -144,7 +156,7 @@ process_jpeg() {
     cp -p "$file" "$backup"
 
     rc=0
-    jpegoptim --strip-all --quiet "$file" >/dev/null 2>&1 || rc=$?
+    jpegoptim --quiet "$file" >/dev/null 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
         cp -p "$backup" "$file"
         echo "  ! jpegoptim error (exit $rc), keeping original: $file" >&2

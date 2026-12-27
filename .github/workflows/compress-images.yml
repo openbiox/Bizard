@@ -29,8 +29,11 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # serialize with the other main-housekeeping auto-commit workflows
-  group: main-housekeeping-${{ github.ref }}
+  # Own group, not the shared main-housekeeping-* one: GitHub keeps only
+  # one pending run per group, so a burst of unrelated housekeeping
+  # pushes could silently drop a pending compression. Cross-workflow
+  # push races are handled by the rebase/retry loop below.
+  group: compress-images-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -72,14 +75,15 @@ jobs:
         run: |
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git config user.name  "github-actions[bot]"
-          git add -A images/
+          git add -u -- images/
           if git diff --cached --quiet -- images/; then
             echo "No image changes to commit."
             exit 0
           fi
           git commit -m 'chore: compress images'
           # Other housekeeping workflows and human merges can advance main
-          # while this job runs; rebase onto the pushed tip and retry.
+          # while this job runs. Rebase and retry the push; regenerate the
+          # compression if the rebase conflicts or new images arrived.
           for attempt in 1 2 3; do
             if git push origin "HEAD:${{ github.ref_name }}"; then
               exit 0
@@ -89,5 +93,21 @@ jobs:
               exit 1
             fi
             git fetch origin "${{ github.ref_name }}"
-            git rebase "origin/${{ github.ref_name }}"
+            if git rebase "origin/${{ github.ref_name }}"; then
+              bash scripts/compress-images.sh images/
+              git add -u -- images/
+              if ! git diff --cached --quiet -- images/; then
+                git commit --amend --no-edit
+              fi
+            else
+              git rebase --abort || true
+              git reset --hard "origin/${{ github.ref_name }}"
+              bash scripts/compress-images.sh images/
+              git add -u -- images/
+              if git diff --cached --quiet -- images/; then
+                echo "No image changes to commit after rebase onto latest ${GITHUB_REF_NAME}."
+                exit 0
+              fi
+              git commit -m 'chore: compress images'
+            fi
           done
