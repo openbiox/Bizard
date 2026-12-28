@@ -386,23 +386,33 @@ jobs:
           # so the markers must be re-added after every snapshot.
           #
           # Marker set = BASE (explicit, cumulative — packages behind a known
-          # incident) ∪ detected. The detector diffs the previous lockfile
-          # (origin/main) against the new one: for every package F in the
-          # fresh-install set whose dependency G is also in that set but is
-          # reachable ONLY through cache-linked packages, those bridge
-          # packages are marked. The fresh-install set starts as the
-          # version-changed packages and grows with every bridge added, so
-          # detection must iterate to a FIXPOINT: a bridge marked in round 1
-          # joins the fresh-install set and may itself reach a fresh
-          # dependency through another cache-linked package. One-pass
-          # detection missed exactly that for KEGGREST (marked as a bridge in
-          # round 1, then built before BiocGenerics 0.60.1 — reachable only
-          # through the cache-linked Biostrings — existed):
+          # incident) ∪ markers inherited from the previous lockfile ∪
+          # detected. Carrying the previous lockfile's markers forward keeps
+          # the set monotone: a refresh must never shrink it, and a snapshot
+          # (which drops all markers) does not lose them.
+          #
+          # The detector diffs the previous lockfile (origin/main) against
+          # the new one: for every package F in the fresh-install set whose
+          # dependency G is also in that set but is reachable ONLY through
+          # cache-linked packages, those bridge packages are marked. Two
+          # install sets must both be closed:
+          #  - stale cache (first restore after a lockfile change):
+          #    forced = version-changed packages ∪ markers;
+          #  - warm cache (exact lockfile cache hit, all later restores):
+          #    forced = markers alone.
+          # Detection therefore iterates to a FIXPOINT over both sets: a
+          # bridge marked in round 1 joins the forced set and may itself
+          # reach a dependency only through another cache-linked package.
+          # One-pass detection missed exactly that for KEGGREST (marked as a
+          # bridge in round 1, then built before BiocGenerics 0.60.1 —
+          # reachable only through the cache-linked Biostrings — existed):
           #   Error in loadNamespace ...: there is no package called
           #   'BiocGenerics'  (schedule run 52255830271 on main, PR run
           #   52267178673; both aborted renv::restore() and rolled back all
-          #   720 packages). Each round only adds bridges, so the loop
-          # terminates; the invariant is asserted below before writing.
+          #   720 packages). Warm-cache closure similarly needs SparseArray
+          # and marquee (paths DelayedArray -> SparseArray -> XVector and
+          # ggforce -> marquee -> textshaping). Each round only adds bridges,
+          # so the loop terminates at a fixpoint.
           # Insert markers as one-line text edits rather than re-serializing
           # the whole lockfile: full JSON round-trips either mangle structure
           # (jsonlite auto-unboxes length-1 dependency arrays; renv's own
@@ -458,25 +468,24 @@ jobs:
           if (is.null(prev)) {
             message("no previous lockfile available; using BASE markers only")
           } else {
+            inherited <- all_names[vapply(all_names, function(p)
+              identical(prev$Packages[[p]]$Cacheable, FALSE), logical(1))]
+            markers <- sort(unique(c(markers, inherited)))
             fresh <- all_names[vapply(all_names, function(p) {
               q <- prev$Packages[[p]]
               is.null(q) || !identical(q$Version, lock$Packages[[p]]$Version)
             }, logical(1))]
 
             repeat {
-              additions <- gaps(unique(c(fresh, markers)))
+              additions <- union(gaps(markers), gaps(unique(c(fresh, markers))))
               if (!length(additions)) break
               message("detector: adding ", length(additions), " bridge(s): ",
                       paste(sort(additions), collapse = ","))
               markers <- sort(unique(c(markers, additions)))
             }
 
-            leftover <- gaps(unique(c(fresh, markers)))
-            if (length(leftover)) {
-              stop(sprintf("Cacheable detector did not converge; unbridged: %s",
-                           paste(sort(leftover), collapse = ", ")))
-            }
             message("detector: fresh=", length(fresh),
+                    ", inherited=", length(inherited),
                     ", marked=", if (length(markers)) paste(markers, collapse = ",") else "(none)")
           }
 
