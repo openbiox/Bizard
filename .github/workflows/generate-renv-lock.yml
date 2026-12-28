@@ -386,12 +386,35 @@ jobs:
           # so the markers must be re-added after every snapshot.
           #
           # Marker set = BASE (explicit, cumulative — packages behind a known
-          # incident) ∪ detected. The detector diffs the previous lockfile
-          # (origin/main) against the new one: for every fresh package F
-          # whose fresh dependency G is reachable ONLY through cache-linked
-          # packages, those bridge packages are marked. Insert markers as
-          # one-line text edits rather than re-serializing the whole
-          # lockfile: full JSON round-trips either mangle structure
+          # incident) ∪ markers inherited from the previous lockfile ∪
+          # detected. Carrying the previous lockfile's markers forward keeps
+          # the set monotone: a refresh must never shrink it, and a snapshot
+          # (which drops all markers) does not lose them.
+          #
+          # The detector diffs the previous lockfile (origin/main) against
+          # the new one: for every package F in the fresh-install set whose
+          # dependency G is also in that set but is reachable ONLY through
+          # cache-linked packages, those bridge packages are marked. Two
+          # install sets must both be closed:
+          #  - stale cache (first restore after a lockfile change):
+          #    forced = version-changed packages ∪ markers;
+          #  - warm cache (exact lockfile cache hit, all later restores):
+          #    forced = markers alone.
+          # Detection therefore iterates to a FIXPOINT over both sets: a
+          # bridge marked in round 1 joins the forced set and may itself
+          # reach a dependency only through another cache-linked package.
+          # One-pass detection missed exactly that for KEGGREST (marked as a
+          # bridge in round 1, then built before BiocGenerics 0.60.1 —
+          # reachable only through the cache-linked Biostrings — existed):
+          #   Error in loadNamespace ...: there is no package called
+          #   'BiocGenerics'  (schedule run 52255830271 on main, PR run
+          #   52267178673; both aborted renv::restore() and rolled back all
+          #   720 packages). Warm-cache closure similarly needs SparseArray
+          # and marquee (paths DelayedArray -> SparseArray -> XVector and
+          # ggforce -> marquee -> textshaping). Each round only adds bridges,
+          # so the loop terminates at a fixpoint.
+          # Insert markers as one-line text edits rather than re-serializing
+          # the whole lockfile: full JSON round-trips either mangle structure
           # (jsonlite auto-unboxes length-1 dependency arrays; renv's own
           # lockfile_write() corrupts R$Repositories) or reorder keys.
           BASE <- c("export", "gdtools", "ragg", "bslib", "ggplot2",
@@ -422,32 +445,50 @@ jobs:
             p <- jsonlite::fromJSON("/tmp/prev-renv.lock", simplifyVector = FALSE)
             if (is.null(p$Packages)) NULL else p
           }, error = function(e) NULL)
-          detected <- character(0)
+          # Packages outside `forced` that lie on a path from a package in
+          # `forced` to one of its dependencies in `forced` (and therefore
+          # hide an install-order edge renv's graph cannot see).
+          gaps <- function(forced) {
+            out <- character(0)
+            for (f in forced) {
+              reach <- closure(f, lock$Packages)
+              missing <- setdiff(intersect(reach, forced),
+                                 closure(f, lock$Packages, allowed = forced))
+              for (g in missing) {
+                bridges <- setdiff(reach, forced)
+                hit <- bridges[vapply(bridges, function(b)
+                  g %in% closure(b, lock$Packages), logical(1))]
+                out <- c(out, hit)
+              }
+            }
+            setdiff(unique(out), forced)
+          }
+
+          markers <- sort(unique(intersect(BASE, all_names)))
           if (is.null(prev)) {
             message("no previous lockfile available; using BASE markers only")
           } else {
+            inherited <- all_names[vapply(all_names, function(p)
+              identical(prev$Packages[[p]]$Cacheable, FALSE), logical(1))]
+            markers <- sort(unique(c(markers, inherited)))
             fresh <- all_names[vapply(all_names, function(p) {
               q <- prev$Packages[[p]]
               is.null(q) || !identical(q$Version, lock$Packages[[p]]$Version)
             }, logical(1))]
-            for (f in fresh) {
-              reach <- closure(f, lock$Packages)
-              fresh_reach <- intersect(reach, fresh)
-              via_fresh <- closure(f, lock$Packages, allowed = fresh)
-              missing <- setdiff(fresh_reach, via_fresh)
-              for (g in missing) {
-                bridges <- intersect(reach, setdiff(all_names, fresh))
-                hit <- bridges[vapply(bridges, function(c_)
-                  g %in% closure(c_, lock$Packages), logical(1))]
-                detected <- c(detected, hit)
-              }
+
+            repeat {
+              additions <- union(gaps(markers), gaps(unique(c(fresh, markers))))
+              if (!length(additions)) break
+              message("detector: adding ", length(additions), " bridge(s): ",
+                      paste(sort(additions), collapse = ","))
+              markers <- sort(unique(c(markers, additions)))
             }
-            detected <- sort(unique(detected))
+
             message("detector: fresh=", length(fresh),
-                    ", marked=", if (length(detected)) paste(detected, collapse = ",") else "(none)")
+                    ", inherited=", length(inherited),
+                    ", marked=", if (length(markers)) paste(markers, collapse = ",") else "(none)")
           }
 
-          markers <- sort(unique(intersect(c(BASE, detected), all_names)))
           lines <- readLines("renv.lock")
           for (pkg in markers) {
             # A marker can only pre-exist if the snapshot input already
